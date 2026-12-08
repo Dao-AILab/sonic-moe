@@ -2,6 +2,7 @@
 # Copyright (c) 2025, Wentao Guo, Mayank Mishra, Xinle Cheng, Ion Stoica, Tri Dao
 # ********************************************************************************
 
+import functools
 import itertools
 from functools import partial
 
@@ -169,6 +170,17 @@ _gc._get_sm100_configs = _fast_sm100_configs
 # decoration time, so it needs an explicit rebuild. The per-epilogue autotuners behind
 # gemm_act / gemm_dact are built on first call and read the patched generators already.
 gemm_tuned.configs = [AutotuneConfig(config=c) for c in _gc.get_all_configs()]
+
+
+def _on_input_device(fn):
+    """Launch on x's GPU, not the current one, for models whose layers sit on different GPUs."""
+
+    @functools.wraps(fn)
+    def wrapper(x, *args, **kwargs):
+        with torch.cuda.device(x.device):
+            return fn(x, *args, **kwargs)
+
+    return wrapper
 
 
 class TC_Softmax_Topk_Router_Function(torch.autograd.Function):
@@ -479,6 +491,7 @@ class _DownProjection(torch.autograd.Function):
         return None, dh, dw2, db2, ds, *[None] * 10
 
 
+@_on_input_device
 def moe_TC_softmax_topk_layer(
     x: torch.Tensor,
     router_w: torch.Tensor,
@@ -568,6 +581,7 @@ def moe_TC_softmax_topk_layer(
 # We assume token_indices is already SORTED ascendingly !!!
 #   and len(token_indices) = len(expert_indices) = len(router_scores)
 # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+@_on_input_device
 def moe_general_routing_inputs(
     x: torch.Tensor,
     router_scores: torch.Tensor,
