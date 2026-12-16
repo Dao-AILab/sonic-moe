@@ -197,41 +197,42 @@ class _TopK:
             for i in cutlass.range_constexpr(cute.size(tXrX_f32)):
                 tXrX_f32[i] = tXrX_f32[i] - log_normalizer
 
-        # Encode indices into mantissa low bits.
-        log_N = int(math.log2(self.next_power_of_2_N))
-        idx_mask = const_expr((1 << log_N) - 1)
-        input_vecsize = cutlass.const_expr(input_tv_layout.shape[1][0])
-        tXrX_u32 = cute.recast_tensor(tXrX_f32, cutlass.Uint32)
-        # Encode indices into the last log_N bits of tXrX_u32
-        for i in cutlass.range(cute.size(tXrX_u32), unroll_full=True):
-            # tXcX only keeps track of the indices for every @vecsize elements
-            col_idx = cutlass.Uint32(tXcX[i // input_vecsize][1] + i % input_vecsize)
-            # If positive, invert the bits of the index, so that if there's a tie,
-            # indices coming from a earlier column will win.
-            encoded_idx = ~col_idx if tXrX_f32[i] >= 0 else col_idx
-            # Mask to keep only the last log_N bits of the encoded index
-            encoded_idx = encoded_idx & idx_mask
-            # Clear the last log_N bits and set them to our encoded index
-            tXrX_u32[i] = (tXrX_u32[i] & ~idx_mask) | encoded_idx
-
-        # Fill OOB values with -inf for top-k
+        # Fill OOB values with -inf before key encoding.
         if const_expr((not is_even_N) or (self.N != self.next_power_of_2_N)):
             utils.fill_oob(tXrX_f32, tXpX, -tXrX_f32.element_type.inf)
 
-        threads_per_row = input_tv_layout.shape[0][0]
-        topk_vals = bitonic_topk(tXrX_f32, self.next_power_of_2_K, warp_width=threads_per_row)
+        # Encode (Float32 value, column index) into an order-preserving signed Int32 key:
+        # NaN (canonicalized to +qNaN) > +inf > finite > -inf, with earlier columns
+        # winning ties in every value class without fmin/fmax dropping NaN.
+        log_N = int(math.log2(self.next_power_of_2_N))
+        idx_mask = cutlass.Int32((1 << log_N) - 1)
+        input_vecsize = cutlass.const_expr(input_tv_layout.shape[1][0])
+        tXrX_i32 = cute.recast_tensor(tXrX_f32, cutlass.Int32)
+        for i in cutlass.range(cute.size(tXrX_i32), unroll_full=True):
+            col_idx = cutlass.Int32(tXcX[i // input_vecsize][1] + i % input_vecsize)
+            raw_bits = tXrX_i32[i]
+            abs_bits = raw_bits & cutlass.Int32(0x7FFFFFFF)
+            nan_mask = (cutlass.Int32(0x7F800000) - abs_bits) >> cutlass.Int32(31)
+            bits = (raw_bits & ~nan_mask) | (cutlass.Int32(0x7FC00000) & nan_mask)
+            sign_mask = bits >> cutlass.Int32(31)
+            encoded_idx = (col_idx ^ ~sign_mask) & idx_mask
+            packed = (bits & ~idx_mask) | encoded_idx
+            tXrX_i32[i] = packed ^ (sign_mask & cutlass.Int32(0x7FFFFFFF))
 
-        # Extract indices and clean values
-        topk_vals_u32 = cute.recast_tensor(topk_vals, cutlass.Uint32)
+        threads_per_row = input_tv_layout.shape[0][0]
+        topk_keys = bitonic_topk(tXrX_i32, self.next_power_of_2_K, warp_width=threads_per_row)
+
+        # Decode ordered Int32 keys back into cleaned Float32 values and original indices.
+        topk_vals = cute.make_rmem_tensor(self.next_power_of_2_K, cutlass.Float32)
+        topk_vals_i32 = cute.recast_tensor(topk_vals, cutlass.Int32)
         topk_indices = cute.make_rmem_tensor(self.k, cutlass.Int32)
         for i in cutlass.range_constexpr(self.k):
-            # Extract the encoded index from the last log_N bits
-            encoded_idx = topk_vals_u32[i] & idx_mask
-            # Check if original value was positive by looking at the cleaned value
-            topk_vals_u32[i] = topk_vals_u32[i] & ~idx_mask  # Clear last log_N bits
-            # If positive, we need to invert the bits back to get original index
-            col_idx = ~encoded_idx if topk_vals[i] >= 0 else encoded_idx
-            topk_indices[i] = cutlass.Int32(col_idx & idx_mask)
+            key = topk_keys[i]
+            sign_mask = key >> cutlass.Int32(31)
+            packed = key ^ (sign_mask & cutlass.Int32(0x7FFFFFFF))
+            encoded_idx = packed & idx_mask
+            topk_vals_i32[i] = packed & ~idx_mask
+            topk_indices[i] = cutlass.Int32((encoded_idx ^ ~sign_mask) & idx_mask)
 
         # TopK-then-Softmax
         if const_expr(self.mode == _TopKMode.SOFTMAX_OVER_TOPK):
