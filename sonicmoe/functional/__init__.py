@@ -11,7 +11,12 @@ import torch
 import torch.nn.functional as F
 from quack.autotuner import AutotuneConfig
 from quack.gemm_config import GemmConfig
-from quack.gemm_interface import gemm, gemm_act, gemm_tuned
+from quack.gemm_interface import gemm, gemm_act
+
+try:
+    from quack.gemm_interface import gemm_tuned
+except ImportError:
+    gemm_tuned = None
 
 from ..enums import ActivationType, is_glu
 from .backward import (
@@ -168,7 +173,9 @@ _gc._get_sm100_configs = _fast_sm100_configs
 # gemm_tuned (plain GEMMs: down projection, dw1/dw2) captured its config list at
 # decoration time, so it needs an explicit rebuild. The per-epilogue autotuners behind
 # gemm_act / gemm_dact are built on first call and read the patched generators already.
-gemm_tuned.configs = [AutotuneConfig(config=c) for c in _gc.get_all_configs()]
+# quack main removed gemm_tuned; the import guard above keeps sonic-moe importable there.
+if gemm_tuned is not None:
+    gemm_tuned.configs = [AutotuneConfig(config=c) for c in _gc.get_all_configs()]
 
 
 class TC_Softmax_Topk_Router_Function(torch.autograd.Function):
